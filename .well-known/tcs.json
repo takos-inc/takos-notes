@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "tcs.repo/v1",
+  "id": "takos-notes",
+  "modulePath": "deploy/takoform-edge-v1",
+  "kind": "worker",
+  "surface": "service",
+  "provider": "edge",
+  "category": "productivity",
+  "tags": ["productivity", "notes", "wiki", "markdown", "mcp"],
+  "suggestedName": "takos-notes",
+  "name": {
+    "ja": "Takos Notes",
+    "en": "Takos Notes"
+  },
+  "description": {
+    "ja": "SQLite FTS5 全文検索・[[wiki-link]] バックリンク・Streamable-HTTP MCP を備えた Pure-Edge Markdown ノート＆ナレッジ Wiki です。",
+    "en": "A pure-edge Markdown notes and knowledge wiki with SQLite FTS5 full-text search, [[wiki-link]] backlinks, and a Streamable-HTTP MCP server."
+  },
+  "badge": {
+    "ja": "すぐ試せる",
+    "en": "Quick start"
+  },
+  "iconUrl": "public/icon.svg"
+}
