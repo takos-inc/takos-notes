@@ -14,7 +14,7 @@ Self-hostable, pure-edge Markdown notes and knowledge wiki with SQLite FTS5 full
 
 ## MCP Tools (`/mcp`)
 
-Authenticate with `Authorization: Bearer <MCP_AUTH_TOKEN>` (auto-generated via write-only `private_inputs_wo` unless `mcp_allow_unauthenticated = true`) or a Takosumi Interface OAuth Bearer JWT.
+Authenticate with `Authorization: Bearer <MCP_AUTH_TOKEN>` (auto-generated via write-only `private_inputs_wo` unless `mcp_allow_unauthenticated = true`), a Takosumi Interface OAuth opaque token (`taksrv_*` verified via `/oauth/userinfo`), or an OIDC Bearer JWT. Supports MCP protocol revisions `2025-11-25` and `2025-06-18`.
 
 | Tool | Description |
 | --- | --- |
@@ -30,7 +30,7 @@ Authenticate with `Authorization: Bearer <MCP_AUTH_TOKEN>` (auto-generated via w
 - **Takosumi Accounts OIDC** (`takosumi_accounts_issuer_url` + `takosumi_accounts_client_id`): Enforces PKCE sign-in (`/api/auth/login` -> `/api/auth/callback`) with JWKS RS256/ES256 verification and HMAC-signed `HttpOnly` session cookies.
 - **Standalone access token** (`app_access_token`): Enforces passphrase/token sign-in (`/api/auth/token-login`) or Bearer auth on `/api/*`.
 - **Personal open workspace** (`allow_unauthenticated_access = true`, default): Applies **only** when neither OIDC nor `app_access_token` is configured. Configuring OIDC or `app_access_token` automatically enforces authentication.
-- **MCP protection**: `/mcp` is **always** authenticated by default via an auto-generated 32-byte `MCP_AUTH_TOKEN` (or OIDC OAuth) unless `mcp_allow_unauthenticated = true` is explicitly set.
+- **MCP protection**: `/mcp` is **always** authenticated by default via an auto-generated 32-byte `MCP_AUTH_TOKEN` (or Takosumi Interface OAuth / OIDC) unless `mcp_allow_unauthenticated = true` is explicitly set (standalone mode only; cannot be combined with `takosumi_accounts_issuer_url`).
 
 ## Deploy with OpenTofu (Takoform Edge v1)
 

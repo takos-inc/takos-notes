@@ -1,6 +1,6 @@
 /**
  * Transactional SQLite repository layer for Takos Notes.
- * Supports BOTH Takoform Edge SQLiteDatabase/1.0.0 and Cloudflare D1 via wrapSqlDb().
+ * Supports BOTH Takoform Edge SQLiteDatabase/1.0.0 and Cloudflare D1 via createEdgeSqliteClient().
  * - Stores precomputed bounded excerpts so listings never fetch full note bodies (respecting Edge 8 MiB result cap).
  * - Commits notes + tags + wiki-links + FTS5 atomically inside a single bounded transaction (<= 15 statements).
  * - Enforces UTF-8 byte limits and unicode61-aligned FTS5 query tokenization.
@@ -11,8 +11,14 @@ import {
   normalizeSlug,
   normalizeTags,
   slugify,
+  truncateUtf16,
 } from "../shared/markdown";
-import { wrapSqlDb, type AnySQLiteBinding, type EdgeSqlValue, type SqlStatement } from "./sqlite";
+import {
+  createEdgeSqliteClient,
+  type AnySqliteBinding,
+  type EdgeSqlValue,
+  type SqlStatement,
+} from "@takos-inc/edge-kit/sqlite";
 
 const textEncoder = new TextEncoder();
 const MAX_CONTENT_UTF8_BYTES = 512 * 1024;
@@ -103,13 +109,12 @@ function parseTagsJson(raw: string): string[] {
 }
 
 export function makeExcerpt(content: string): string {
-  const plain = content
-    .slice(0, 4096)
+  const plain = truncateUtf16(content, 4096)
     .replace(/```[\s\S]*?```/gu, " ")
     .replace(/[#>*_`[\]()]/gu, " ")
     .replace(/\s+/gu, " ")
     .trim();
-  return plain.length > 180 ? `${plain.slice(0, 177)}...` : plain;
+  return plain.length > 180 ? `${truncateUtf16(plain, 177)}...` : plain;
 }
 
 function rowToNote(row: RawNoteRow): NoteRecord {
@@ -207,12 +212,12 @@ function buildIndexStatements(note: NoteRecord): SqlStatement[] {
 }
 
 export async function findNoteByIdOrSlug(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   idOrSlug: string,
 ): Promise<NoteRecord | null> {
   const trimmed = idOrSlug.trim();
   if (!trimmed) return null;
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const row = await db.queryFirst<RawNoteRow>(
     "SELECT id, slug, title, content, excerpt, tags_json, pinned, created_at, updated_at FROM notes WHERE id = ? OR slug = ? LIMIT 1",
     [trimmed, normalizeSlug(trimmed) || trimmed],
@@ -221,10 +226,10 @@ export async function findNoteByIdOrSlug(
 }
 
 export async function getNoteBacklinks(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   note: Pick<NoteRecord, "id" | "slug">,
 ): Promise<BacklinksResult> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const incoming = await db.query<IncomingBacklink>(
     `SELECT n.id AS note_id, n.slug, n.title, l.link_text, n.updated_at
      FROM note_links l
@@ -265,10 +270,10 @@ export async function getNoteBacklinks(
 }
 
 export async function listNotes(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   options: { tag?: string; pinned?: boolean; limit?: number; offset?: number } = {},
 ): Promise<{ notes: NoteSummary[]; total: number; limit: number; offset: number }> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const limit = clampLimit(options.limit, 50, 90);
   const offset = clampOffset(options.offset);
   const tag = options.tag ? normalizeTags([options.tag])[0] : undefined;
@@ -310,10 +315,10 @@ export async function listNotes(
 }
 
 export async function searchNotes(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   options: { query: string; tag?: string; pinned?: boolean; limit?: number; offset?: number },
 ): Promise<{ notes: NoteSummary[]; total: number; limit: number; offset: number; query: string }> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const limit = clampLimit(options.limit, 25, 90);
   const offset = clampOffset(options.offset);
   const ftsQuery = buildSafeFtsQuery(options.query);
@@ -371,9 +376,9 @@ export async function searchNotes(
 }
 
 export async function listTags(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
 ): Promise<{ tag: string; count: number }[]> {
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   const rows = await db.query<{ tag: string; count: number }>(
     `SELECT tag, COUNT(*) AS count
      FROM note_tags
@@ -396,11 +401,11 @@ export interface UpsertNoteInput {
 }
 
 export async function upsertNote(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   input: UpsertNoteInput,
 ): Promise<{ note: NoteRecord; created: boolean }> {
-  const db = wrapSqlDb(binding);
-  const title = input.title.trim().slice(0, 240);
+  const db = createEdgeSqliteClient(binding);
+  const title = truncateUtf16(input.title.trim(), 240);
   if (!title) throw new Error("title is required");
   if (textEncoder.encode(input.content).byteLength > MAX_CONTENT_UTF8_BYTES) {
     throw new Error("content exceeds 512 KiB UTF-8 limit");
@@ -515,12 +520,12 @@ export async function upsertNote(
 }
 
 export async function deleteNote(
-  binding: AnySQLiteBinding,
+  binding: AnySqliteBinding,
   idOrSlug: string,
 ): Promise<NoteRecord | null> {
   const existing = await findNoteByIdOrSlug(binding, idOrSlug);
   if (!existing) return null;
-  const db = wrapSqlDb(binding);
+  const db = createEdgeSqliteClient(binding);
   await db.transaction([
     { sql: "DELETE FROM notes_fts WHERE note_id = ?", params: [existing.id] },
     { sql: "DELETE FROM note_tags WHERE note_id = ?", params: [existing.id] },

@@ -9,27 +9,38 @@ export interface WikiLink {
   readonly rawTarget: string;
 }
 
+export function truncateUtf16(value: string, maxUnits: number): string {
+  if (value.length <= maxUnits) return value;
+  const sliced = value.slice(0, maxUnits);
+  const last = sliced.charCodeAt(sliced.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? sliced.slice(0, -1) : sliced;
+}
+
 export function slugify(input: string): string {
-  const normalized = input
-    .normalize("NFKC")
-    .trim()
-    .toLowerCase()
-    .replace(/['"`]/gu, "")
-    .replace(/[^\p{L}\p{N}]+/gu, "-")
-    .replace(/^-+|-+$/gu, "")
-    .slice(0, 120);
+  const normalized = truncateUtf16(
+    input
+      .normalize("NFKC")
+      .trim()
+      .toLowerCase()
+      .replace(/['"`]/gu, "")
+      .replace(/[^\p{L}\p{N}]+/gu, "-")
+      .replace(/^-+|-+$/gu, ""),
+    120,
+  );
   return normalized || "untitled";
 }
 
 export function normalizeSlug(raw: string): string {
-  return raw
-    .normalize("NFKC")
-    .trim()
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}-]+/gu, "-")
-    .replace(/-+/gu, "-")
-    .replace(/^-+|-+$/gu, "")
-    .slice(0, 120);
+  return truncateUtf16(
+    raw
+      .normalize("NFKC")
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}-]+/gu, "-")
+      .replace(/-+/gu, "-")
+      .replace(/^-+|-+$/gu, ""),
+    120,
+  );
 }
 
 export function normalizeTags(tags: unknown): string[] {
@@ -38,14 +49,16 @@ export function normalizeTags(tags: unknown): string[] {
   const out: string[] = [];
   for (const item of tags) {
     if (typeof item !== "string") continue;
-    const tag = item
-      .normalize("NFKC")
-      .trim()
-      .toLowerCase()
-      .replace(/^#+/u, "")
-      .replace(/[^\p{L}\p{N}_-]+/gu, "-")
-      .replace(/^-+|-+$/gu, "")
-      .slice(0, 48);
+    const tag = truncateUtf16(
+      item
+        .normalize("NFKC")
+        .trim()
+        .toLowerCase()
+        .replace(/^#+/u, "")
+        .replace(/[^\p{L}\p{N}_-]+/gu, "-")
+        .replace(/^-+|-+$/gu, ""),
+      48,
+    );
     if (!tag || seen.has(tag)) continue;
     seen.add(tag);
     out.push(tag);

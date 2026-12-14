@@ -2,8 +2,15 @@
  * Takos Notes — Pure Web-Standard Edge Worker entrypoint.
  */
 
+import { safeDecodePathParam } from "@takos-inc/edge-kit/http";
+import { createMcpHandler, toolJson, type McpToolDefinition } from "@takos-inc/edge-kit/mcp";
 import { formatNoteAsMarkdownFile } from "../shared/markdown";
-import { checkAppAuth, handleAuthRoute, handleProtectedResourceMetadata } from "./auth";
+import {
+  authorizeMcpRequest,
+  checkAppAuth,
+  handleAuthRoute,
+  handleProtectedResourceMetadata,
+} from "./auth";
 import {
   ConflictError,
   deleteNote,
@@ -14,15 +21,15 @@ import {
   searchNotes,
   upsertNote,
 } from "./db";
-import { handleMcpRequest, type McpToolDefinition } from "./mcp";
 import {
   applySecurityHeaders,
   jsonResponse,
-  readBoundedJson,
-  safeDecodePathParam,
+  readBoundedJsonObject,
   verifySameOriginCsrf,
 } from "./security";
 import type { ExecutionContextLike, NotesEnv } from "./types";
+
+const APP_VERSION = "0.2.0";
 
 const SPA_SHELL_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -44,7 +51,8 @@ function buildMcpTools(env: NotesEnv): McpToolDefinition[] {
   return [
     {
       name: "search_notes",
-      description: "Full-text search Markdown notes using SQLite FTS5 with optional tag/pinned filter.",
+      description:
+        "Full-text search Markdown notes using SQLite FTS5 with optional tag/pinned filter.",
       annotations: { readOnlyHint: true, idempotentHint: true },
       inputSchema: {
         type: "object",
@@ -53,24 +61,32 @@ function buildMcpTools(env: NotesEnv): McpToolDefinition[] {
           query: { type: "string", description: "Search query text." },
           tag: { type: "string", description: "Optional tag slug to filter by." },
           pinned: { type: "boolean", description: "Optional pinned status filter." },
-          limit: { type: "integer", minimum: 1, maximum: 90, description: "Max results (default 25)." },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 90,
+            description: "Max results (default 25).",
+          },
           offset: { type: "integer", minimum: 0, description: "Pagination offset." },
         },
         required: ["query"],
       },
       handler: async (args) => {
-        return searchNotes(env.DB, {
-          query: args.query as string,
-          tag: args.tag as string | undefined,
-          pinned: args.pinned as boolean | undefined,
-          limit: args.limit as number | undefined,
-          offset: args.offset as number | undefined,
-        });
+        return toolJson(
+          await searchNotes(env.DB, {
+            query: args.query as string,
+            tag: args.tag as string | undefined,
+            pinned: args.pinned as boolean | undefined,
+            limit: args.limit as number | undefined,
+            offset: args.offset as number | undefined,
+          }),
+        );
       },
     },
     {
       name: "read_note",
-      description: "Read a full Markdown note by slug or ID, including incoming and outgoing [[wiki-links]].",
+      description:
+        "Read a full Markdown note by slug or ID, including incoming and outgoing [[wiki-links]].",
       annotations: { readOnlyHint: true, idempotentHint: true },
       inputSchema: {
         type: "object",
@@ -91,19 +107,23 @@ function buildMcpTools(env: NotesEnv): McpToolDefinition[] {
         const note = await findNoteByIdOrSlug(env.DB, key);
         if (!note) throw new Error(`Note not found: ${key}`);
         const backlinks = await getNoteBacklinks(env.DB, note);
-        return { note, backlinks };
+        return toolJson({ note, backlinks });
       },
     },
     {
       name: "upsert_note",
-      description: "Create a new Markdown note or update an existing note by slug, syncing FTS5 and [[wiki-links]].",
+      description:
+        "Create a new Markdown note or update an existing note by slug, syncing FTS5 and [[wiki-links]].",
       annotations: { idempotentHint: true },
       inputSchema: {
         type: "object",
         additionalProperties: false,
         properties: {
           title: { type: "string", minLength: 1, description: "Note title." },
-          slug: { type: "string", description: "Optional URL-safe slug (derived from title if omitted)." },
+          slug: {
+            type: "string",
+            description: "Optional URL-safe slug (derived from title if omitted).",
+          },
           content: { type: "string", description: "Markdown body (supports [[wiki-links]])." },
           tags: {
             type: "array",
@@ -124,7 +144,7 @@ function buildMcpTools(env: NotesEnv): McpToolDefinition[] {
           mode: "upsert",
         });
         const backlinks = await getNoteBacklinks(env.DB, note);
-        return { created, note, backlinks };
+        return toolJson({ created, note, backlinks });
       },
     },
     {
@@ -149,7 +169,7 @@ function buildMcpTools(env: NotesEnv): McpToolDefinition[] {
         if (!key.trim()) throw new Error("id_or_slug (or slug/id) is required");
         const deleted = await deleteNote(env.DB, key);
         if (!deleted) throw new Error(`Note not found: ${key}`);
-        return { deleted: true, id: deleted.id, slug: deleted.slug };
+        return toolJson({ deleted: true, id: deleted.id, slug: deleted.slug });
       },
     },
     {
@@ -162,17 +182,28 @@ function buildMcpTools(env: NotesEnv): McpToolDefinition[] {
         properties: {
           tag: { type: "string", description: "Optional tag filter." },
           pinned: { type: "boolean", description: "Optional pinned status filter." },
-          limit: { type: "integer", minimum: 1, maximum: 90, description: "Page size (default 50)." },
-          offset: { type: "integer", minimum: 0, description: "Pagination offset (default 0)." },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 90,
+            description: "Page size (default 50).",
+          },
+          offset: {
+            type: "integer",
+            minimum: 0,
+            description: "Pagination offset (default 0).",
+          },
         },
       },
       handler: async (args) => {
-        return listNotes(env.DB, {
-          tag: args.tag as string | undefined,
-          pinned: args.pinned as boolean | undefined,
-          limit: args.limit as number | undefined,
-          offset: args.offset as number | undefined,
-        });
+        return toolJson(
+          await listNotes(env.DB, {
+            tag: args.tag as string | undefined,
+            pinned: args.pinned as boolean | undefined,
+            limit: args.limit as number | undefined,
+            offset: args.offset as number | undefined,
+          }),
+        );
       },
     },
     {
@@ -197,7 +228,7 @@ function buildMcpTools(env: NotesEnv): McpToolDefinition[] {
         if (!key.trim()) throw new Error("id_or_slug (or slug/id) is required");
         const note = await findNoteByIdOrSlug(env.DB, key);
         if (!note) throw new Error(`Note not found: ${key}`);
-        return getNoteBacklinks(env.DB, note);
+        return toolJson(await getNoteBacklinks(env.DB, note));
       },
     },
   ];
@@ -212,20 +243,23 @@ export async function handleFetch(
   const path = url.pathname;
 
   if (path === "/healthz" && request.method === "GET") {
-    return jsonResponse({ ok: true, service: "takos-notes", version: "0.1.0" });
+    return jsonResponse({ ok: true, service: "takos-notes", version: APP_VERSION });
   }
 
   // RFC 9728 OAuth Protected Resource Metadata
   const prm = handleProtectedResourceMetadata(request, url, env);
   if (prm) return prm;
 
-  // Streamable-HTTP MCP endpoint
+  // Streamable-HTTP MCP endpoint (2025-11-25 via @takos-inc/edge-kit/mcp)
   if (path === "/mcp") {
-    return handleMcpRequest(request, env, {
-      serverName: "takos-notes",
-      serverVersion: "0.1.0",
+    const handleMcp = createMcpHandler({
+      serverInfo: { name: "takos-notes", version: APP_VERSION },
+      ...(env.APP_URL ? { canonicalAppUrl: env.APP_URL } : {}),
+      validationErrorMode: "tool-error",
+      authorize: (req) => authorizeMcpRequest(req, env),
       tools: buildMcpTools(env),
     });
+    return handleMcp(request);
   }
 
   // Auth endpoints
@@ -265,8 +299,12 @@ export async function handleFetch(
           : pinnedParam === "0" || pinnedParam === "false"
             ? false
             : undefined;
-      const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined;
-      const offset = url.searchParams.get("offset") ? Number(url.searchParams.get("offset")) : undefined;
+      const limit = url.searchParams.get("limit")
+        ? Number(url.searchParams.get("limit"))
+        : undefined;
+      const offset = url.searchParams.get("offset")
+        ? Number(url.searchParams.get("offset"))
+        : undefined;
 
       if (q) {
         return jsonResponse(await searchNotes(env.DB, { query: q, tag, pinned, limit, offset }));
@@ -275,7 +313,7 @@ export async function handleFetch(
     }
 
     if (path === "/api/notes" && request.method === "POST") {
-      const parsed = await readBoundedJson<{
+      const parsed = await readBoundedJsonObject<{
         title?: unknown;
         slug?: unknown;
         content?: unknown;
@@ -309,9 +347,9 @@ export async function handleFetch(
 
     const noteExportMatch = /^\/api\/notes\/([^/]+)\/export$/u.exec(path);
     if (noteExportMatch && request.method === "GET") {
-      const key = safeDecodePathParam(noteExportMatch[1]!);
-      if (key === null) return jsonResponse({ error: "Malformed path parameter" }, 400);
-      const note = await findNoteByIdOrSlug(env.DB, key);
+      const decoded = safeDecodePathParam(noteExportMatch[1]!);
+      if (!decoded.ok) return jsonResponse({ error: "Malformed path parameter" }, 400);
+      const note = await findNoteByIdOrSlug(env.DB, decoded.value);
       if (!note) return jsonResponse({ error: "Note not found" }, 404);
       const md = formatNoteAsMarkdownFile(note);
       const safeFilename = note.slug.replace(/[^a-zA-Z0-9_-]/gu, "-") || "note";
@@ -329,17 +367,18 @@ export async function handleFetch(
 
     const noteBacklinksMatch = /^\/api\/notes\/([^/]+)\/backlinks$/u.exec(path);
     if (noteBacklinksMatch && request.method === "GET") {
-      const key = safeDecodePathParam(noteBacklinksMatch[1]!);
-      if (key === null) return jsonResponse({ error: "Malformed path parameter" }, 400);
-      const note = await findNoteByIdOrSlug(env.DB, key);
+      const decoded = safeDecodePathParam(noteBacklinksMatch[1]!);
+      if (!decoded.ok) return jsonResponse({ error: "Malformed path parameter" }, 400);
+      const note = await findNoteByIdOrSlug(env.DB, decoded.value);
       if (!note) return jsonResponse({ error: "Note not found" }, 404);
       return jsonResponse(await getNoteBacklinks(env.DB, note));
     }
 
     const noteMatch = /^\/api\/notes\/([^/]+)$/u.exec(path);
     if (noteMatch) {
-      const key = safeDecodePathParam(noteMatch[1]!);
-      if (key === null) return jsonResponse({ error: "Malformed path parameter" }, 400);
+      const decoded = safeDecodePathParam(noteMatch[1]!);
+      if (!decoded.ok) return jsonResponse({ error: "Malformed path parameter" }, 400);
+      const key = decoded.value;
 
       if (request.method === "GET") {
         const note = await findNoteByIdOrSlug(env.DB, key);
@@ -351,7 +390,7 @@ export async function handleFetch(
       if (request.method === "PUT" || request.method === "PATCH") {
         const existing = await findNoteByIdOrSlug(env.DB, key);
         if (!existing) return jsonResponse({ error: "Note not found" }, 404);
-        const parsed = await readBoundedJson<{
+        const parsed = await readBoundedJsonObject<{
           title?: unknown;
           slug?: unknown;
           content?: unknown;
@@ -397,7 +436,10 @@ export async function handleFetch(
   }
 
   // Serve UI shell directly with guaranteed strict CSP headers (works with or without env.ASSETS)
-  if ((path === "/" || path === "/index.html") && (request.method === "GET" || request.method === "HEAD")) {
+  if (
+    (path === "/" || path === "/index.html") &&
+    (request.method === "GET" || request.method === "HEAD")
+  ) {
     return applySecurityHeaders(
       new Response(request.method === "HEAD" ? null : SPA_SHELL_HTML, {
         status: 200,
