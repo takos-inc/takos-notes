@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { createInterfaceTokenCache, timingSafeEqual } from "@takos-inc/edge-kit/auth";
+import {
+  createMockD1Database,
+  createMockEdgeSqlite,
+  createMockInterfaceOAuthFetch,
+} from "@takos-inc/edge-kit/testing";
 import {
   extractWikiLinks,
   formatNoteAsMarkdownFile,
@@ -8,10 +14,8 @@ import {
   sanitizeHref,
 } from "../src/shared/markdown";
 import { handleFetch } from "../src/worker/index";
-import { base64UrlEncode, timingSafeEqual } from "../src/worker/security";
+import { base64UrlEncode } from "../src/worker/security";
 import type { NotesEnv } from "../src/worker/types";
-import { createTestD1Database } from "./d1-adapter";
-import { createTestEdgeSQLiteDatabase } from "./edge-sqlite-adapter";
 
 const root = resolve(import.meta.dir, "..");
 const schemaSql = readFileSync(join(root, "migrations", "0001_init.sql"), "utf8");
@@ -23,14 +27,14 @@ afterEach(() => {
   cleanups = [];
 });
 
-function createEnv(
+async function createEnv(
   overrides: Partial<NotesEnv> = {},
   runtime: "edge-v1" | "d1" = "edge-v1",
-): NotesEnv {
+): Promise<NotesEnv> {
   const factory =
     runtime === "edge-v1"
-      ? createTestEdgeSQLiteDatabase(schemaSql)
-      : createTestD1Database(schemaSql);
+      ? await createMockEdgeSqlite({ schemaSql })
+      : await createMockD1Database({ schemaSql });
   cleanups.push(factory.close);
   return {
     DB: factory.db,
@@ -132,12 +136,14 @@ describe("Markdown XSS protection, fenced code & [[wiki-links]]", () => {
 for (const runtime of ["edge-v1", "d1"] as const) {
   describe(`REST API, FTS5 Search, Backlinks & Export (${runtime})`, () => {
     test("CRUD notes, 409 conflict on duplicate POST, FTS5 dotted search, backlinks, SPA shell & 400 malformed path", async () => {
-      const env = createEnv({}, runtime);
+      const env = await createEnv({}, runtime);
 
       // Health check + strict CSP header + SPA shell
       const health = await req(env, "/healthz");
       expect(health.status).toBe(200);
+      expect(await health.json()).toEqual({ ok: true, service: "takos-notes", version: "0.2.0" });
       expect(health.headers.get("Content-Security-Policy")).toContain("default-src 'self'");
+      expect(health.headers.get("Content-Security-Policy")).toContain("img-src 'self' https: data:");
 
       const index = await req(env, "/");
       expect(index.status).toBe(200);
@@ -146,6 +152,17 @@ for (const runtime of ["edge-v1", "d1"] as const) {
 
       // Malformed percent encoding returns 400 cleanly
       expect((await req(env, "/api/notes/%E0%A4%A")).status).toBe(400);
+
+      // Non-object JSON body returns 400 cleanly
+      expect(
+        (
+          await req(env, "/api/notes", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(["not-an-object"]),
+          })
+        ).status,
+      ).toBe(400);
 
       // Missing API note returns JSON 404 (never SPA HTML)
       const missing = await req(env, "/api/notes/does-not-exist");
@@ -223,6 +240,33 @@ for (const runtime of ["edge-v1", "d1"] as const) {
       expect(expRes.headers.get("Content-Type")).toContain("text/markdown");
       expect(await expRes.text()).toContain('slug: "edge-runtime"');
 
+      // PUT update + Unicode surrogate-pair truncation boundaries (emoji / supplementary CJK)
+      const emojiBody = "📝".repeat(91);
+      const putRes = await req(env, "/api/notes/edge-runtime", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: emojiBody }),
+      });
+      expect(putRes.status).toBe(200);
+      const updatedJson = (await (await req(env, "/api/notes/edge-runtime")).json()) as {
+        note: { content: string };
+      };
+      expect(updatedJson.note.content).toBe(emojiBody);
+
+      for (const payload of [
+        { title: `${"a".repeat(239)}📝`, slug: "emoji-title", content: emojiBody },
+        { title: "CJK Slug", slug: `${"z".repeat(119)}𠮷`, content: "ok" },
+        { title: "CJK Tag", tags: [`${"x".repeat(47)}𠮷`], content: "ok" },
+        { title: "CJK Wiki", content: `See [[${"c".repeat(119)}𠮷]].` },
+      ]) {
+        const uRes = await req(env, "/api/notes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        expect(uRes.status).toBe(201);
+      }
+
       // Delete removes note, FTS5, and backlinks atomically
       const delRes = await req(env, "/api/notes/architecture-overview", { method: "DELETE" });
       expect(delRes.status).toBe(200);
@@ -242,7 +286,7 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
   });
 
   test("APP_ACCESS_TOKEN protects REST API and enforces same-origin CSRF on cookies", async () => {
-    const env = createEnv({
+    const env = await createEnv({
       ALLOW_UNAUTHENTICATED_ACCESS: undefined,
       APP_ACCESS_TOKEN: "workspace-secret-passphrase",
       APP_SESSION_SECRET: "session-signing-secret-at-least-32-chars",
@@ -274,7 +318,7 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
     expect(csrfBlocked.status).toBe(403);
   });
 
-  test("OIDC PKCE login + callback + Takosumi Interface OAuth opaque token (taksrv_*) + RFC 9728 metadata (P1-5)", async () => {
+  test("OIDC PKCE login + callback + Takosumi Interface OAuth opaque token (taksrv_*) + positive cache + RFC 9728 metadata (P1-5)", async () => {
     const kp = await crypto.subtle.generateKey(
       { name: "ECDSA", namedCurve: "P-256" },
       true,
@@ -297,59 +341,55 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
     }
 
     let capturedNonce = "";
-    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (u.endsWith("/.well-known/openid-configuration")) {
-        return new Response(
-          JSON.stringify({
-            issuer: "https://accounts.takosumi.test",
-            authorization_endpoint: "https://accounts.takosumi.test/authorize",
-            token_endpoint: "https://accounts.takosumi.test/token",
-            jwks_uri: "https://accounts.takosumi.test/jwks",
-          }),
-          { status: 200 },
-        );
-      }
-      if (u.endsWith("/jwks")) {
-        return new Response(JSON.stringify({ keys: [pubJwk] }), { status: 200 });
-      }
-      if (u.endsWith("/oauth/userinfo")) {
-        const authHdr = new Headers(init?.headers).get("authorization");
-        if (authHdr === "Bearer taksrv_valid_mcp_token") {
+    const oauthMock = createMockInterfaceOAuthFetch({
+      issuerUrl: "https://accounts.takosumi.test",
+      tokens: {
+        taksrv_valid_mcp_token: {
+          sub: "owner-123",
+          aud: "https://notes.example.com/mcp",
+          scope: "mcp.invoke",
+          takosumi: {
+            workspace_id: "ws_01",
+            capsule_id: "cap_notes_01",
+            interface_id: "if_mcp",
+            interface_binding_id: "bind_01",
+            interface_resolved_revision: 1,
+          },
+        },
+      },
+      fallbackFetch: (async (input: RequestInfo | URL) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (u.endsWith("/.well-known/openid-configuration")) {
           return new Response(
             JSON.stringify({
-              token_use: "interface_oauth",
-              sub: "owner-123",
-              aud: "https://notes.example.com/mcp",
-              scope: "mcp.invoke",
-              takosumi: {
-                workspace_id: "ws_01",
-                capsule_id: "cap_notes_01",
-                interface_id: "if_mcp",
-                interface_binding_id: "bind_01",
-                interface_resolved_revision: 1,
-              },
+              issuer: "https://accounts.takosumi.test",
+              authorization_endpoint: "https://accounts.takosumi.test/authorize",
+              token_endpoint: "https://accounts.takosumi.test/token",
+              jwks_uri: "https://accounts.takosumi.test/jwks",
             }),
             { status: 200 },
           );
         }
-        return new Response("Unauthorized", { status: 401 });
-      }
-      if (u.endsWith("/token")) {
-        const idToken = await signIdToken({
-          iss: "https://accounts.takosumi.test",
-          sub: "owner-123",
-          aud: "client-notes",
-          nonce: capturedNonce,
-          name: "Takos User",
-          exp: Math.floor(Date.now() / 1000) + 300,
-        });
-        return new Response(JSON.stringify({ id_token: idToken }), { status: 200 });
-      }
-      return new Response("Not Found", { status: 404 });
-    }) as typeof fetch;
+        if (u.endsWith("/jwks")) {
+          return new Response(JSON.stringify({ keys: [pubJwk] }), { status: 200 });
+        }
+        if (u.endsWith("/token")) {
+          const idToken = await signIdToken({
+            iss: "https://accounts.takosumi.test",
+            sub: "owner-123",
+            aud: "client-notes",
+            nonce: capturedNonce,
+            name: "Takos User",
+            exp: Math.floor(Date.now() / 1000) + 300,
+          });
+          return new Response(JSON.stringify({ id_token: idToken }), { status: 200 });
+        }
+        return new Response("Not Found", { status: 404 });
+      }) as typeof fetch,
+    });
 
-    const env = createEnv({
+    const tokenCache = createInterfaceTokenCache({ ttlMs: 30_000, maxEntries: 16 });
+    const env = await createEnv({
       ALLOW_UNAUTHENTICATED_ACCESS: undefined,
       APP_WORKSPACE_ID: "ws_01",
       APP_CAPSULE_ID: "cap_notes_01",
@@ -357,7 +397,8 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
       OIDC_CLIENT_ID: "client-notes",
       OIDC_OWNER_SUB: "owner-123",
       APP_SESSION_SECRET: "oidc-session-secret-0123456789abcdef",
-      __OIDC_FETCH__: mockFetch,
+      __OIDC_FETCH__: oauthMock.fetch,
+      __INTERFACE_TOKEN_CACHE__: tokenCache,
     });
 
     // RFC 9728 Protected Resource Metadata
@@ -367,19 +408,22 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
     expect(prmJson.resource).toBe("https://notes.example.com/mcp");
     expect(prmJson.authorization_servers).toEqual(["https://accounts.takosumi.test"]);
 
-    // Takosumi Interface OAuth opaque token works on /mcp
-    const ifaceMcp = await req(env, "/mcp", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer taksrv_valid_mcp_token",
-        "MCP-Protocol-Version": "2025-11-25",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    });
-    expect(ifaceMcp.status).toBe(200);
+    // Takosumi Interface OAuth opaque token works on /mcp (cached on 2nd call)
+    for (let i = 0; i < 2; i++) {
+      const ifaceMcp = await req(env, "/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer taksrv_valid_mcp_token",
+          "MCP-Protocol-Version": "2025-11-25",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/list" }),
+      });
+      expect(ifaceMcp.status).toBe(200);
+    }
+    expect(oauthMock.calls).toHaveLength(1);
 
-    // Invalid opaque token rejected with resource_metadata challenge
+    // Invalid opaque token rejected with resource_metadata challenge and NEVER cached
     const badIface = await req(env, "/mcp", {
       method: "POST",
       headers: {
@@ -390,6 +434,7 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
     });
     expect(badIface.status).toBe(401);
     expect(badIface.headers.get("WWW-Authenticate")).toContain("resource_metadata=");
+    expect(oauthMock.calls).toHaveLength(2);
 
     // Browser OIDC PKCE flow
     const loginRes = await req(env, "/api/auth/login");
@@ -405,7 +450,9 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
       { headers: { Cookie: txCookie } },
     );
     expect(cbRes.status).toBe(302);
-    const sessionCookie = (cbRes.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+    const setCookies = cbRes.headers.getSetCookie();
+    expect(setCookies.length).toBeGreaterThanOrEqual(2);
+    const sessionCookie = setCookies.find((c) => c.startsWith("takos_session="))!.split(";")[0]!;
     const statusJson = (await (
       await req(env, "/api/auth/status", { headers: { Cookie: sessionCookie } })
     ).json()) as { authenticated: boolean; user: { sub: string } };
@@ -413,99 +460,164 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
     expect(statusJson.user.sub).toBe("owner-123");
   });
 
-  test("MCP /mcp enforces schema validation (P1-9), protocol version (P2), null ID rejection, and all 6 tools", async () => {
-    const env = createEnv();
+  for (const runtime of ["edge-v1", "d1"] as const) {
+    test(`MCP /mcp enforces Origin guard, SEP-1303 schema validation, protocol version, null ID rejection, and all 6 tools (${runtime})`, async () => {
+      const env = await createEnv({}, runtime);
 
-    const mcpCall = async (body: unknown, protoVersion = "2025-11-25") =>
-      req(env, "/mcp", {
+      // Cross-origin DNS-rebinding attempt rejected with 403
+      const crossOrigin = await req(env, "/mcp", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Origin: "https://evil.example",
           Authorization: `Bearer ${env.MCP_AUTH_TOKEN}`,
-          "MCP-Protocol-Version": protoVersion,
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      expect(crossOrigin.status).toBe(403);
+
+      const mcpCall = async (body: unknown, protoVersion = "2025-11-25") =>
+        req(env, "/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${env.MCP_AUTH_TOKEN}`,
+            "MCP-Protocol-Version": protoVersion,
+          },
+          body: JSON.stringify(body),
+        });
+
+      // Unsupported protocol version -> 400
+      expect((await mcpCall({ jsonrpc: "2.0", id: 1, method: "ping" }, "1999-01-01")).status).toBe(
+        400,
+      );
+
+      // Null ID -> 400
+      expect((await mcpCall({ jsonrpc: "2.0", id: null, method: "ping" })).status).toBe(400);
+
+      // Notification method with id -> 400
+      expect(
+        (await mcpCall({ jsonrpc: "2.0", id: 99, method: "notifications/initialized" })).status,
+      ).toBe(400);
+
+      // Unknown tool -> JSON-RPC -32602
+      const unknownTool = (await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "tools/call",
+          params: { name: "nonexistent_tool", arguments: {} },
+        })
+      ).json()) as { error: { code: number } };
+      expect(unknownTool.error.code).toBe(-32602);
+
+      // Schema enforcement (MCP 2025-11-25 SEP-1303): missing required `content` -> CallToolResult isError: true
+      const missingContent = (await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: { name: "upsert_note", arguments: { title: "Only Title" } },
+        })
+      ).json()) as { result: { isError: boolean; content: { text: string }[] } };
+      expect(missingContent.result.isError).toBe(true);
+      expect(missingContent.result.content[0]!.text).toContain("content");
+
+      // Full tool lifecycle covering all 6 tools
+      const init = await mcpCall({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      expect(init.status).toBe(200);
+      expect(init.headers.get("MCP-Protocol-Version")).toBe("2025-11-25");
+      const initBody = (await init.json()) as {
+        result: { serverInfo: { name: string; version: string } };
+      };
+      expect(initBody.result.serverInfo).toEqual({ name: "takos-notes", version: "0.2.0" });
+
+      expect((await mcpCall({ jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(
+        202,
+      );
+
+      const listToolsRes = (await (
+        await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      ).json()) as {
+        result: { tools: { name: string }[] };
+      };
+      expect(listToolsRes.result.tools.map((t) => t.name).sort()).toEqual([
+        "delete_note",
+        "get_backlinks",
+        "list_notes",
+        "read_note",
+        "search_notes",
+        "upsert_note",
+      ]);
+
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "upsert_note",
+          arguments: { title: "MCP Spec", content: "Streamable HTTP.", tags: ["mcp"], pinned: true },
+        },
+      });
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "upsert_note",
+          arguments: { title: "Agent Guide", content: "See [[MCP Spec]].", tags: ["mcp"] },
+        },
       });
 
-    // Unsupported protocol version -> 400
-    expect((await mcpCall({ jsonrpc: "2.0", id: 1, method: "ping" }, "1999-01-01")).status).toBe(400);
+      const readJson = (await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 50,
+          method: "tools/call",
+          params: { name: "read_note", arguments: { slug: "mcp-spec" } },
+        })
+      ).json()) as { result: { structuredContent: { note: { title: string } } } };
+      expect(readJson.result.structuredContent.note.title).toBe("MCP Spec");
 
-    // Null ID -> 400
-    expect((await mcpCall({ jsonrpc: "2.0", id: null, method: "ping" })).status).toBe(400);
+      const searchJson = (await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 51,
+          method: "tools/call",
+          params: { name: "search_notes", arguments: { query: "Streamable" } },
+        })
+      ).json()) as { result: { structuredContent: { notes: { slug: string }[] } } };
+      expect(searchJson.result.structuredContent.notes.map((n) => n.slug)).toEqual(["mcp-spec"]);
 
-    // Notification method with id -> 400
-    expect(
-      (await mcpCall({ jsonrpc: "2.0", id: 99, method: "notifications/initialized" })).status,
-    ).toBe(400);
+      const listNotesJson = (await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 52,
+          method: "tools/call",
+          params: { name: "list_notes", arguments: { tag: "mcp" } },
+        })
+      ).json()) as { result: { structuredContent: { total: number } } };
+      expect(listNotesJson.result.structuredContent.total).toBe(2);
 
-    // Schema enforcement: upsert_note missing required `content` -> JSON-RPC -32602 (P1-9)
-    const missingContent = (await (
-      await mcpCall({
-        jsonrpc: "2.0",
-        id: 10,
-        method: "tools/call",
-        params: { name: "upsert_note", arguments: { title: "Only Title" } },
-      })
-    ).json()) as { error: { code: number; message: string } };
-    expect(missingContent.error.code).toBe(-32602);
-    expect(missingContent.error.message).toContain("content");
+      const blJson = (await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "get_backlinks", arguments: { slug: "mcp-spec" } },
+        })
+      ).json()) as { result: { structuredContent: { incoming: { slug: string }[] } } };
+      expect(blJson.result.structuredContent.incoming.map((x) => x.slug)).toEqual(["agent-guide"]);
 
-    // Full tool lifecycle
-    const init = await mcpCall({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-    expect(init.status).toBe(200);
-    expect(init.headers.get("MCP-Protocol-Version")).toBe("2025-11-25");
-
-    expect((await mcpCall({ jsonrpc: "2.0", method: "notifications/initialized" })).status).toBe(202);
-
-    const listRes = (await (await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json()) as {
-      result: { tools: { name: string }[] };
-    };
-    expect(listRes.result.tools.map((t) => t.name).sort()).toEqual([
-      "delete_note",
-      "get_backlinks",
-      "list_notes",
-      "read_note",
-      "search_notes",
-      "upsert_note",
-    ]);
-
-    await mcpCall({
-      jsonrpc: "2.0",
-      id: 3,
-      method: "tools/call",
-      params: {
-        name: "upsert_note",
-        arguments: { title: "MCP Spec", content: "Streamable HTTP.", tags: ["mcp"], pinned: true },
-      },
+      const delJson = (await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: { name: "delete_note", arguments: { slug: "agent-guide" } },
+        })
+      ).json()) as { result: { structuredContent: { deleted: boolean } } };
+      expect(delJson.result.structuredContent.deleted).toBe(true);
     });
-    await mcpCall({
-      jsonrpc: "2.0",
-      id: 4,
-      method: "tools/call",
-      params: {
-        name: "upsert_note",
-        arguments: { title: "Agent Guide", content: "See [[MCP Spec]].", tags: ["mcp"] },
-      },
-    });
-
-    const blJson = (await (
-      await mcpCall({
-        jsonrpc: "2.0",
-        id: 5,
-        method: "tools/call",
-        params: { name: "get_backlinks", arguments: { slug: "mcp-spec" } },
-      })
-    ).json()) as { result: { structuredContent: { incoming: { slug: string }[] } } };
-    expect(blJson.result.structuredContent.incoming.map((x) => x.slug)).toEqual(["agent-guide"]);
-
-    const delJson = (await (
-      await mcpCall({
-        jsonrpc: "2.0",
-        id: 6,
-        method: "tools/call",
-        params: { name: "delete_note", arguments: { slug: "agent-guide" } },
-      })
-    ).json()) as { result: { structuredContent: { deleted: boolean } } };
-    expect(delJson.result.structuredContent.deleted).toBe(true);
-  });
+  }
 });
