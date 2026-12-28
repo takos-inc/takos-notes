@@ -236,6 +236,53 @@ async function fetchOidcDiscovery(env: AuthEnv): Promise<OidcDiscoveryDoc> {
   };
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const ALLOWED_ACCESS_TOKEN_HEADER_TYPES = new Set([
+  "at+jwt",
+  "application/at+jwt",
+  "jwt",
+  "application/jwt",
+]);
+
+const ALLOWED_ID_TOKEN_HEADER_TYPES = new Set([
+  "jwt",
+  "application/jwt",
+  "id+jwt",
+  "application/id+jwt",
+]);
+
+const ALLOWED_ACCESS_TOKEN_PAYLOAD_TYPES = new Set(["bearer", "access", "at+jwt"]);
+const ALLOWED_ID_TOKEN_PAYLOAD_TYPES = new Set(["id", "id_token", "id+jwt"]);
+
+function extractJwtScopes(claims: Record<string, unknown>): Set<string> {
+  const scopes = new Set<string>();
+  if (typeof claims.scope === "string") {
+    for (const part of claims.scope.trim().split(/\s+/u)) {
+      if (part) scopes.add(part);
+    }
+  }
+  if (Array.isArray(claims.scp)) {
+    for (const item of claims.scp) {
+      if (
+        typeof item === "string" &&
+        item.length > 0 &&
+        item === item.trim() &&
+        !/\s/u.test(item)
+      ) {
+        scopes.add(item);
+      }
+    }
+  } else if (typeof claims.scp === "string") {
+    for (const part of claims.scp.trim().split(/\s+/u)) {
+      if (part) scopes.add(part);
+    }
+  }
+  return scopes;
+}
+
 function parseJwtParts(token: string): {
   header: Record<string, unknown>;
   payload: Record<string, unknown>;
@@ -245,14 +292,9 @@ function parseJwtParts(token: string): {
   const parts = token.split(".");
   if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
   try {
-    const header = JSON.parse(textDecoder.decode(base64UrlDecode(parts[0]))) as Record<
-      string,
-      unknown
-    >;
-    const payload = JSON.parse(textDecoder.decode(base64UrlDecode(parts[1]))) as Record<
-      string,
-      unknown
-    >;
+    const header: unknown = JSON.parse(textDecoder.decode(base64UrlDecode(parts[0])));
+    const payload: unknown = JSON.parse(textDecoder.decode(base64UrlDecode(parts[1])));
+    if (!isPlainRecord(header) || !isPlainRecord(payload)) return null;
     const signature = base64UrlDecode(parts[2]);
     return {
       header,
@@ -270,6 +312,10 @@ async function verifyJwtWithJwks(options: {
   jwksUri: string;
   expectedIssuer: string;
   expectedAudiences: readonly string[];
+  forbiddenAudiences?: readonly string[];
+  requireSingleAudience?: boolean;
+  tokenKind: "id" | "access";
+  requiredScopes?: readonly string[];
   expectedNonce?: string;
   ownerSub?: string;
   fetchFn: typeof fetch;
@@ -279,6 +325,16 @@ async function verifyJwtWithJwks(options: {
 
   const alg = parsed.header.alg;
   if (alg !== "RS256" && alg !== "ES256") return null;
+
+  if (parsed.header.typ !== undefined) {
+    if (typeof parsed.header.typ !== "string") return null;
+    const normalizedHeaderTyp = parsed.header.typ.trim().toLowerCase();
+    const allowedHeaderTypes =
+      options.tokenKind === "access"
+        ? ALLOWED_ACCESS_TOKEN_HEADER_TYPES
+        : ALLOWED_ID_TOKEN_HEADER_TYPES;
+    if (!allowedHeaderTypes.has(normalizedHeaderTyp)) return null;
+  }
 
   const jwksRes = await fetchBoundedBodyWithTimeout(
     options.fetchFn,
@@ -341,13 +397,84 @@ async function verifyJwtWithJwks(options: {
     return null;
   }
 
+  if (options.tokenKind === "access") {
+    // Reject OIDC ID tokens and non-access JWTs on OAuth resource endpoints
+    if (claims.token_use !== undefined && claims.token_use !== "access") return null;
+    if (claims.typ !== undefined) {
+      if (
+        typeof claims.typ !== "string" ||
+        !ALLOWED_ACCESS_TOKEN_PAYLOAD_TYPES.has(claims.typ.trim().toLowerCase())
+      ) {
+        return null;
+      }
+    }
+    if (
+      claims.nonce !== undefined ||
+      claims.at_hash !== undefined ||
+      claims.c_hash !== undefined ||
+      claims.s_hash !== undefined
+    ) {
+      return null;
+    }
+  } else {
+    if (claims.token_use !== undefined && claims.token_use !== "id") return null;
+    if (claims.typ !== undefined) {
+      if (
+        typeof claims.typ !== "string" ||
+        !ALLOWED_ID_TOKEN_PAYLOAD_TYPES.has(claims.typ.trim().toLowerCase())
+      ) {
+        return null;
+      }
+    }
+  }
+
   const aud = claims.aud;
-  const audList = typeof aud === "string" ? [aud] : Array.isArray(aud) ? aud : [];
+  const audList =
+    typeof aud === "string"
+      ? [aud]
+      : Array.isArray(aud) && aud.every((a): a is string => typeof a === "string")
+        ? aud
+        : [];
+  if (audList.length === 0 || audList.some((a) => a.trim() === "")) return null;
+
   if (
-    options.expectedAudiences.length > 0 &&
-    !audList.some((a) => typeof a === "string" && options.expectedAudiences.includes(a))
+    options.forbiddenAudiences &&
+    options.forbiddenAudiences.length > 0 &&
+    audList.some((a) => options.forbiddenAudiences!.includes(a))
   ) {
     return null;
+  }
+
+  if (options.expectedAudiences.length === 0) return null;
+
+  if (options.requireSingleAudience) {
+    if (audList.length !== 1 || !options.expectedAudiences.includes(audList[0]!)) {
+      return null;
+    }
+  } else {
+    if (!audList.some((a) => options.expectedAudiences.includes(a))) {
+      return null;
+    }
+    // OIDC Core §3.1.3.7: multi-audience tokens require azp matching an expected client audience;
+    // when azp is present on any token, it must also match an expected audience.
+    if (audList.length > 1) {
+      if (typeof claims.azp !== "string" || !options.expectedAudiences.includes(claims.azp)) {
+        return null;
+      }
+    } else if (claims.azp !== undefined) {
+      if (typeof claims.azp !== "string" || !options.expectedAudiences.includes(claims.azp)) {
+        return null;
+      }
+    }
+  }
+
+  if (options.requiredScopes && options.requiredScopes.length > 0) {
+    const tokenScopes = extractJwtScopes(claims);
+    for (const required of options.requiredScopes) {
+      if (!tokenScopes.has(required)) {
+        return null;
+      }
+    }
   }
 
   if (options.expectedNonce !== undefined) {
@@ -429,7 +556,9 @@ export async function checkAppAuth(request: Request, env: AuthEnv): Promise<Auth
  * Authorizes Streamable-HTTP MCP requests using @takos-inc/edge-kit/auth:
  * 1. Standalone constant-time MCP_AUTH_TOKEN (if configured)
  * 2. Takosumi Interface OAuth opaque token (`taksrv_*`) validated via `/oauth/userinfo`
- * 3. OIDC JWKS Bearer JWT fallback (if issuer configured and non-opaque 3-part JWT supplied)
+ * 3. Standalone OIDC JWKS Bearer access-token JWT fallback (ONLY when neither APP_WORKSPACE_ID
+ *    nor APP_CAPSULE_ID is configured; requires exact `${origin}/mcp` audience, `mcp.invoke`
+ *    scope, and non-ID-token claims)
  * 4. Explicit MCP_ALLOW_UNAUTHENTICATED === "1" ONLY when neither MCP_AUTH_TOKEN nor OIDC issuer is set
  */
 export async function authorizeMcpRequest(
@@ -472,27 +601,31 @@ export async function authorizeMcpRequest(
     return authResult;
   }
 
-  // Fallback for OIDC JWKS Bearer JWTs when issuer is configured
+  // Fallback for standalone OIDC JWKS Bearer access-token JWTs ONLY when not deployed
+  // as a Takosumi capsule (neither APP_WORKSPACE_ID nor APP_CAPSULE_ID is set).
+  // When Takosumi Interface OAuth is active, /mcp OAuth tokens MUST be verified via
+  // /oauth/userinfo so workspace/capsule interface bindings and revocation are enforced.
   const bearer = extractBearerToken(request);
   if (
     bearer &&
     issuer &&
+    !workspaceId &&
+    !capsuleId &&
     !bearer.startsWith(TAKOSUMI_INTERFACE_TOKEN_PREFIX) &&
     bearer.split(".").length === 3
   ) {
     try {
       const discovery = await fetchOidcDiscovery(env);
-      const expectedAudiences = [
-        `${origin}/mcp`,
-        origin,
-        ...(env.OIDC_CLIENT_ID?.trim() ? [env.OIDC_CLIENT_ID.trim()] : []),
-        ...(capsuleId ? [capsuleId] : []),
-      ];
+      const clientId = env.OIDC_CLIENT_ID?.trim();
       const claims = await verifyJwtWithJwks({
         token: bearer,
         jwksUri: discovery.jwks_uri,
         expectedIssuer: discovery.issuer,
-        expectedAudiences,
+        expectedAudiences: [`${origin}/mcp`],
+        forbiddenAudiences: clientId ? [clientId] : undefined,
+        requireSingleAudience: true,
+        tokenKind: "access",
+        requiredScopes: ["mcp.invoke"],
         ownerSub,
         fetchFn: env.__OIDC_FETCH__ ?? fetch,
       });
@@ -705,6 +838,7 @@ export async function handleAuthRoute(
         jwksUri: discovery.jwks_uri,
         expectedIssuer: discovery.issuer,
         expectedAudiences: [clientId],
+        tokenKind: "id",
         expectedNonce: tx.nonce,
         ownerSub: env.OIDC_OWNER_SUB?.trim() || undefined,
         fetchFn,

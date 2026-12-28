@@ -620,4 +620,399 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
       expect(delJson.result.structuredContent.deleted).toBe(true);
     });
   }
+
+  test("/mcp OIDC JWT security: rejects ID tokens, unscoped/wrong-aud/multi-aud JWTs, and disables JWT fallback in Takosumi capsule mode", async () => {
+    const kp = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    );
+    const pubJwk = { ...(await crypto.subtle.exportKey("jwk", kp.publicKey)), kid: "k-sec", use: "sig" };
+
+    async function signJwt(
+      claims: Record<string, unknown>,
+      headerOverrides: Record<string, unknown> = {},
+    ): Promise<string> {
+      const header = base64UrlEncode(
+        new TextEncoder().encode(
+          JSON.stringify({ alg: "ES256", kid: "k-sec", typ: "JWT", ...headerOverrides }),
+        ),
+      );
+      const payload = base64UrlEncode(new TextEncoder().encode(JSON.stringify(claims)));
+      const input = `${header}.${payload}`;
+      const sig = await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" },
+        kp.privateKey,
+        new TextEncoder().encode(input),
+      );
+      return `${input}.${base64UrlEncode(new Uint8Array(sig))}`;
+    }
+
+    const issuer = "https://accounts.takosumi.test";
+    const exp = Math.floor(Date.now() / 1000) + 300;
+    const mcpEndpoint = "https://notes.example.com/mcp";
+
+    const oidcFetch = (async (input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (u.endsWith("/.well-known/openid-configuration")) {
+        return new Response(
+          JSON.stringify({
+            issuer,
+            authorization_endpoint: `${issuer}/authorize`,
+            token_endpoint: `${issuer}/token`,
+            jwks_uri: `${issuer}/jwks`,
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/jwks")) {
+        return new Response(JSON.stringify({ keys: [pubJwk] }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    const callMcp = (env: NotesEnv, token: string) =>
+      req(env, "/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+          "MCP-Protocol-Version": "2025-11-25",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "upsert_note",
+            arguments: { title: "Injected", content: "Should only succeed with valid MCP access token" },
+          },
+        }),
+      });
+
+    // 1. Standalone OIDC mode (no APP_WORKSPACE_ID / APP_CAPSULE_ID)
+    const standaloneEnv = await createEnv({
+      ALLOW_UNAUTHENTICATED_ACCESS: undefined,
+      OIDC_ISSUER_URL: issuer,
+      OIDC_CLIENT_ID: "client-notes",
+      OIDC_OWNER_SUB: "owner-123",
+      __OIDC_FETCH__: oidcFetch,
+    });
+
+    const rejectedTokens = [
+      // Browser OIDC ID token (aud = OIDC_CLIENT_ID, nonce, no scope)
+      await signJwt({ iss: issuer, sub: "owner-123", aud: "client-notes", nonce: "n1", exp }),
+      // Bare origin audience (missing /mcp)
+      await signJwt({
+        iss: issuer,
+        sub: "owner-123",
+        aud: "https://notes.example.com",
+        scope: "mcp.invoke",
+        exp,
+      }),
+      // Client ID audience even with mcp.invoke scope
+      await signJwt({
+        iss: issuer,
+        sub: "owner-123",
+        aud: "client-notes",
+        scope: "mcp.invoke",
+        exp,
+      }),
+      // Missing scope / wrong scope
+      await signJwt({ iss: issuer, sub: "owner-123", aud: mcpEndpoint, exp }),
+      await signJwt({
+        iss: issuer,
+        sub: "owner-123",
+        aud: mcpEndpoint,
+        scope: "openid profile email",
+        exp,
+      }),
+      // ID-token markers even on /mcp audience + mcp.invoke scope
+      await signJwt({
+        iss: issuer,
+        sub: "owner-123",
+        aud: mcpEndpoint,
+        scope: "mcp.invoke",
+        nonce: "n2",
+        exp,
+      }),
+      await signJwt({
+        iss: issuer,
+        sub: "owner-123",
+        aud: mcpEndpoint,
+        scope: "mcp.invoke",
+        at_hash: "abc",
+        exp,
+      }),
+      await signJwt({
+        iss: issuer,
+        sub: "owner-123",
+        aud: mcpEndpoint,
+        scope: "mcp.invoke",
+        c_hash: "def",
+        exp,
+      }),
+      await signJwt({
+        iss: issuer,
+        sub: "owner-123",
+        aud: mcpEndpoint,
+        scope: "mcp.invoke",
+        token_use: "id",
+        exp,
+      }),
+      await signJwt(
+        { iss: issuer, sub: "owner-123", aud: mcpEndpoint, scope: "mcp.invoke", exp },
+        { typ: "id+jwt" },
+      ),
+      await signJwt({
+        iss: issuer,
+        sub: "owner-123",
+        aud: mcpEndpoint,
+        scope: "mcp.invoke",
+        typ: "ID",
+        exp,
+      }),
+      // Multi-audience token rejected (exact single audience required)
+      await signJwt({
+        iss: issuer,
+        sub: "owner-123",
+        aud: [mcpEndpoint, "https://other.example.com"],
+        scope: "mcp.invoke",
+        exp,
+      }),
+      // Non-owner subject rejected when OIDC_OWNER_SUB is configured
+      await signJwt({
+        iss: issuer,
+        sub: "attacker-456",
+        aud: mcpEndpoint,
+        scope: "mcp.invoke",
+        exp,
+      }),
+    ];
+
+    for (const badToken of rejectedTokens) {
+      expect((await callMcp(standaloneEnv, badToken)).status).toBe(401);
+    }
+
+    // Positive controls in standalone OIDC mode: valid access tokens with exact /mcp audience & mcp.invoke scope
+    const validAtJwt = await signJwt(
+      {
+        iss: issuer,
+        sub: "owner-123",
+        aud: mcpEndpoint,
+        scope: "openid mcp.invoke",
+        token_use: "access",
+        exp,
+      },
+      { typ: "at+jwt" },
+    );
+    expect((await callMcp(standaloneEnv, validAtJwt)).status).toBe(200);
+
+    const validScpArrayJwt = await signJwt({
+      iss: issuer,
+      sub: "owner-123",
+      aud: [mcpEndpoint],
+      scp: ["mcp.invoke"],
+      exp,
+    });
+    expect((await callMcp(standaloneEnv, validScpArrayJwt)).status).toBe(200);
+
+    // 2. Takosumi capsule mode (APP_WORKSPACE_ID + APP_CAPSULE_ID active):
+    // OIDC JWKS JWT fallback MUST be disabled so interface binding & revocation cannot be bypassed
+    const capsuleMock = createMockInterfaceOAuthFetch({
+      issuerUrl: issuer,
+      tokens: {
+        taksrv_owner_token: {
+          sub: "owner-123",
+          aud: mcpEndpoint,
+          scope: "mcp.invoke",
+          takosumi: {
+            workspace_id: "ws_01",
+            capsule_id: "cap_notes_01",
+            interface_id: "if_mcp",
+            interface_binding_id: "bind_01",
+            interface_resolved_revision: 1,
+          },
+        },
+        taksrv_other_member: {
+          sub: "other-member-999",
+          aud: mcpEndpoint,
+          scope: "mcp.invoke",
+          takosumi: {
+            workspace_id: "ws_01",
+            capsule_id: "cap_notes_01",
+            interface_id: "if_mcp",
+            interface_binding_id: "bind_02",
+            interface_resolved_revision: 1,
+          },
+        },
+      },
+      fallbackFetch: oidcFetch,
+    });
+
+    const capsuleEnv = await createEnv({
+      ALLOW_UNAUTHENTICATED_ACCESS: undefined,
+      APP_WORKSPACE_ID: "ws_01",
+      APP_CAPSULE_ID: "cap_notes_01",
+      OIDC_ISSUER_URL: issuer,
+      OIDC_CLIENT_ID: "client-notes",
+      OIDC_OWNER_SUB: "owner-123",
+      __OIDC_FETCH__: capsuleMock.fetch,
+    });
+
+    // Even an otherwise valid MCP access-token JWT MUST be rejected in Takosumi capsule mode
+    expect((await callMcp(capsuleEnv, validAtJwt)).status).toBe(401);
+    // Opaque taksrv_* token for owner succeeds
+    expect((await callMcp(capsuleEnv, "taksrv_owner_token")).status).toBe(200);
+
+    // 3. MCP OAuth WITHOUT OIDC_CLIENT_ID still enforces OIDC_OWNER_SUB
+    const mcpOnlyNoClientIdEnv = await createEnv({
+      ALLOW_UNAUTHENTICATED_ACCESS: undefined,
+      APP_WORKSPACE_ID: "ws_01",
+      APP_CAPSULE_ID: "cap_notes_01",
+      OIDC_ISSUER_URL: issuer,
+      OIDC_CLIENT_ID: undefined,
+      OIDC_OWNER_SUB: "owner-123",
+      __OIDC_FETCH__: capsuleMock.fetch,
+    });
+    expect((await callMcp(mcpOnlyNoClientIdEnv, "taksrv_other_member")).status).toBe(401);
+    expect((await callMcp(mcpOnlyNoClientIdEnv, "taksrv_owner_token")).status).toBe(200);
+  });
+
+  test("OIDC /api/auth/callback rejects access-token confusion and multi-aud ID tokens without matching azp", async () => {
+    const kp = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"],
+    );
+    const pubJwk = { ...(await crypto.subtle.exportKey("jwk", kp.publicKey)), kid: "k-cb", use: "sig" };
+
+    async function signToken(
+      claims: Record<string, unknown>,
+      headerOverrides: Record<string, unknown> = {},
+    ): Promise<string> {
+      const header = base64UrlEncode(
+        new TextEncoder().encode(
+          JSON.stringify({ alg: "ES256", kid: "k-cb", typ: "JWT", ...headerOverrides }),
+        ),
+      );
+      const payload = base64UrlEncode(new TextEncoder().encode(JSON.stringify(claims)));
+      const input = `${header}.${payload}`;
+      const sig = await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" },
+        kp.privateKey,
+        new TextEncoder().encode(input),
+      );
+      return `${input}.${base64UrlEncode(new Uint8Array(sig))}`;
+    }
+
+    const issuer = "https://accounts.takosumi.test";
+    const exp = Math.floor(Date.now() / 1000) + 300;
+    let nextIdToken = "";
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (u.endsWith("/.well-known/openid-configuration")) {
+        return new Response(
+          JSON.stringify({
+            issuer,
+            authorization_endpoint: `${issuer}/authorize`,
+            token_endpoint: `${issuer}/token`,
+            jwks_uri: `${issuer}/jwks`,
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/jwks")) {
+        return new Response(JSON.stringify({ keys: [pubJwk] }), { status: 200 });
+      }
+      if (u.endsWith("/token")) {
+        return new Response(JSON.stringify({ id_token: nextIdToken }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    const env = await createEnv({
+      ALLOW_UNAUTHENTICATED_ACCESS: undefined,
+      OIDC_ISSUER_URL: issuer,
+      OIDC_CLIENT_ID: "client-notes",
+      OIDC_OWNER_SUB: "owner-123",
+      APP_SESSION_SECRET: "oidc-session-secret-0123456789abcdef",
+      __OIDC_FETCH__: mockFetch,
+    });
+
+    async function runCallbackWith(
+      buildToken: (nonce: string) => Promise<string>,
+    ): Promise<Response> {
+      const loginRes = await req(env, "/api/auth/login");
+      const location = new URL(loginRes.headers.get("Location")!);
+      const nonce = location.searchParams.get("nonce")!;
+      const state = location.searchParams.get("state")!;
+      const txCookie = (loginRes.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+      nextIdToken = await buildToken(nonce);
+      return req(env, `/api/auth/callback?code=c1&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: txCookie },
+      });
+    }
+
+    // Access token (at+jwt) replayed as id_token -> rejected
+    const atConfused = await runCallbackWith((nonce) =>
+      signToken(
+        { iss: issuer, sub: "owner-123", aud: "client-notes", nonce, exp },
+        { typ: "at+jwt" },
+      ),
+    );
+    expect(atConfused.status).toBe(403);
+
+    // Multi-audience ID token without azp -> rejected
+    const multiAudNoAzp = await runCallbackWith((nonce) =>
+      signToken({
+        iss: issuer,
+        sub: "owner-123",
+        aud: ["client-notes", "other-client"],
+        nonce,
+        exp,
+      }),
+    );
+    expect(multiAudNoAzp.status).toBe(403);
+
+    // Multi-audience ID token with mismatched azp -> rejected
+    const multiAudWrongAzp = await runCallbackWith((nonce) =>
+      signToken({
+        iss: issuer,
+        sub: "owner-123",
+        aud: ["client-notes", "other-client"],
+        azp: "other-client",
+        nonce,
+        exp,
+      }),
+    );
+    expect(multiAudWrongAzp.status).toBe(403);
+
+    // Positive control: multi-audience ID token with matching azp -> accepted
+    const multiAudValidAzp = await runCallbackWith((nonce) =>
+      signToken({
+        iss: issuer,
+        sub: "owner-123",
+        aud: ["client-notes", "other-client"],
+        azp: "client-notes",
+        nonce,
+        exp,
+      }),
+    );
+    expect(multiAudValidAzp.status).toBe(302);
+  });
+
+  test("OpenTofu Edge v1 and v2 modules emit OIDC_OWNER_SUB without requiring OIDC_CLIENT_ID", () => {
+    for (const relPath of [
+      join("deploy", "takoform-edge-v1", "main.tf"),
+      join("deploy", "takoform-edge-v2", "main.tf"),
+    ]) {
+      const tf = readFileSync(join(root, relPath), "utf8");
+      expect(tf).toContain(
+        'local.accounts_issuer_url != "" && local.accounts_owner_sub != "" ? { OIDC_OWNER_SUB = local.accounts_owner_sub } : {}',
+      );
+      expect(tf).not.toContain("local.has_oidc && local.accounts_owner_sub");
+    }
+  });
 });
