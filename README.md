@@ -29,7 +29,7 @@ Authenticate with `Authorization: Bearer <MCP_AUTH_TOKEN>` (auto-generated via w
 
 - **Takosumi Accounts OIDC** (`takosumi_accounts_issuer_url` + `takosumi_accounts_client_id`): Enforces PKCE sign-in (`/api/auth/login` -> `/api/auth/callback`) with JWKS RS256/ES256 verification and HMAC-signed `HttpOnly` session cookies.
 - **Standalone access token** (`app_access_token`): Enforces passphrase/token sign-in (`/api/auth/token-login`) or Bearer auth on `/api/*`.
-- **Personal open workspace** (`allow_unauthenticated_access = true`, default): Applies **only** when neither OIDC nor `app_access_token` is configured. Configuring OIDC or `app_access_token` automatically enforces authentication.
+- **Personal open workspace** (`allow_unauthenticated_access = true`, default): Applies only to standalone installations without Takosumi workspace/capsule, OIDC, session-secret, or `app_access_token` settings. Partial OIDC/OAuth settings never open `/api/*`; configure the OIDC client ID or an app access token for browser access. MCP OAuth with an issuer and no client ID remains available independently.
 - **MCP protection**: `/mcp` is **always** authenticated by default via an auto-generated 32-byte `MCP_AUTH_TOKEN` (or Takosumi Interface OAuth / OIDC) unless `mcp_allow_unauthenticated = true` is explicitly set (standalone mode only; cannot be combined with `takosumi_accounts_issuer_url`).
 
 ## Deploy with OpenTofu (Takoform Edge v1)

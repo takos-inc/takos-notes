@@ -48,8 +48,9 @@ locals {
   effective_mcp_token     = local.has_mcp_auth_token ? trimspace(var.mcp_auth_token) : (local.allocate_mcp_auth_token ? random_bytes.mcp_auth_token[0].hex : "")
   deliver_mcp_auth_token  = local.has_mcp_auth_token || local.allocate_mcp_auth_token
 
-  # Personal open UI applies only when neither OIDC nor APP_ACCESS_TOKEN is configured.
-  effective_allow_unauth_ui = var.allow_unauthenticated_access && !local.has_oidc && !local.has_app_access_token
+  # Personal open UI applies only to standalone installations without protected auth context.
+  has_protected_auth_context = local.accounts_issuer_url != "" || local.accounts_client_id != "" || local.has_client_secret_var || local.has_session_secret_var || local.redirect_uri != "" || local.accounts_owner_sub != "" || local.workspace_id != "" || local.capsule_id != ""
+  effective_allow_unauth_ui  = var.allow_unauthenticated_access && !local.has_protected_auth_context && !local.has_app_access_token
 
   worker_handlers = ["fetch"]
 
@@ -202,8 +203,8 @@ resource "edge_worker_version" "app" {
     create_before_destroy = true
 
     precondition {
-      condition     = local.effective_allow_unauth_ui || local.has_oidc || local.has_app_access_token
-      error_message = "Takos Notes UI requires OIDC, app_access_token, or allow_unauthenticated_access = true."
+      condition     = local.effective_allow_unauth_ui || local.has_oidc || local.has_app_access_token || (local.accounts_issuer_url != "" && local.workspace_id != "" && local.capsule_id != "")
+      error_message = "Takos Notes requires OIDC, app_access_token, standalone open access, or a Takosumi Interface OAuth MCP binding (with REST API locked)."
     }
 
     precondition {

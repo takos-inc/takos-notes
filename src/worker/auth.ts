@@ -122,6 +122,18 @@ export function getAuthMode(env: AuthEnv): AuthMode {
   const clientId = env.OIDC_CLIENT_ID?.trim() ?? "";
   if (issuer && clientId) return "oidc";
   if (env.APP_ACCESS_TOKEN?.trim()) return "token";
+  // Partial Takosumi/OIDC configuration must not turn the REST API into an open workspace.
+  // MCP OAuth can still use the issuer without a browser OIDC client ID.
+  if (
+    issuer ||
+    clientId ||
+    env.OIDC_CLIENT_SECRET?.trim() ||
+    env.OIDC_REDIRECT_URI?.trim() ||
+    env.OIDC_OWNER_SUB?.trim() ||
+    env.APP_SESSION_SECRET?.trim() ||
+    env.APP_WORKSPACE_ID?.trim() ||
+    env.APP_CAPSULE_ID?.trim()
+  ) return "locked";
   if (env.ALLOW_UNAUTHENTICATED_ACCESS === "1") return "open";
   return "locked";
 }

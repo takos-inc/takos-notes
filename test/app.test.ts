@@ -285,6 +285,44 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
     expect(await timingSafeEqual("short", "much-longer-token")).toBe(false);
   });
 
+  test("partial Takosumi/OIDC configuration never opens the REST API", async () => {
+    const standalone = await createEnv();
+    expect((await req(standalone, "/api/notes")).status).toBe(200);
+
+    const partialConfigs: Partial<NotesEnv>[] = [
+      { OIDC_ISSUER_URL: "https://accounts.takosumi.test" },
+      { OIDC_CLIENT_ID: "client-notes" },
+      { OIDC_CLIENT_SECRET: "unused-client-secret" },
+      { OIDC_REDIRECT_URI: "https://notes.example.com/api/auth/callback" },
+      { OIDC_OWNER_SUB: "owner-123" },
+      { APP_SESSION_SECRET: "session-signing-secret-at-least-32-chars" },
+      { APP_WORKSPACE_ID: "ws_01" },
+      { APP_CAPSULE_ID: "cap_notes_01" },
+    ];
+    for (const partial of partialConfigs) {
+      const env = { ...standalone, ...partial };
+      const status = await req(env, "/api/auth/status");
+      expect(await status.json()).toMatchObject({ authenticated: false, authMode: "locked" });
+      expect((await req(env, "/api/notes")).status).toBe(401);
+      expect((await req(env, "/api/notes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Denied", content: "nope" }),
+      })).status).toBe(401);
+      expect((await req(env, "/api/notes/anything", { method: "DELETE" })).status).toBe(401);
+    }
+
+    const issuerWithToken = {
+      ...standalone,
+      OIDC_ISSUER_URL: "https://accounts.takosumi.test",
+      APP_ACCESS_TOKEN: "workspace-secret-passphrase",
+    };
+    expect((await req(issuerWithToken, "/api/notes")).status).toBe(401);
+    expect((await req(issuerWithToken, "/api/notes", {
+      headers: { Authorization: "Bearer workspace-secret-passphrase" },
+    })).status).toBe(200);
+  });
+
   test("APP_ACCESS_TOKEN protects REST API and enforces same-origin CSRF on cookies", async () => {
     const env = await createEnv({
       ALLOW_UNAUTHENTICATED_ACCESS: undefined,
@@ -867,7 +905,7 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
 
     // 3. MCP OAuth WITHOUT OIDC_CLIENT_ID still enforces OIDC_OWNER_SUB
     const mcpOnlyNoClientIdEnv = await createEnv({
-      ALLOW_UNAUTHENTICATED_ACCESS: undefined,
+      ALLOW_UNAUTHENTICATED_ACCESS: "1",
       APP_WORKSPACE_ID: "ws_01",
       APP_CAPSULE_ID: "cap_notes_01",
       OIDC_ISSUER_URL: issuer,
@@ -875,6 +913,7 @@ describe("Authentication, Takosumi Interface OAuth, OIDC PKCE & MCP (2025-11-25)
       OIDC_OWNER_SUB: "owner-123",
       __OIDC_FETCH__: capsuleMock.fetch,
     });
+    expect((await req(mcpOnlyNoClientIdEnv, "/api/notes")).status).toBe(401);
     expect((await callMcp(mcpOnlyNoClientIdEnv, "taksrv_other_member")).status).toBe(401);
     expect((await callMcp(mcpOnlyNoClientIdEnv, "taksrv_owner_token")).status).toBe(200);
   });
