@@ -25,7 +25,7 @@ variable "app_url" {
 variable "worker_manifest_url" {
   description = "Public HTTPS URL of the WorkerBundle/1.0.0 JSON manifest for Takos Notes."
   type        = string
-  default     = "https://raw.githubusercontent.com/takos-inc/takos-notes/fd69870ea1470d91e00e7a7002537332d5c80c6f/deploy/takoform-edge-v1/artifacts/worker-manifest.json"
+  default     = "https://raw.githubusercontent.com/takos-inc/takos-notes/23c76392f0415eff5a43f198664495aa13026a1a/deploy/takoform-edge-v1/artifacts/worker-manifest.json"
   nullable    = false
 
   validation {
@@ -42,7 +42,7 @@ variable "worker_manifest_url" {
 variable "worker_manifest_sha256" {
   description = "Lowercase 64-hex SHA-256 digest of worker-manifest.json."
   type        = string
-  default     = "26c4de721cddd0c7a9e0f55d490348780aa8b7010c05d7a7b2485a85a8007b15"
+  default     = "cd86cca28a5bb0a26bc6739bd2df2802c3ced73073a7ebaaf6e877e9c0ed6fc2"
   nullable    = false
 
   validation {
