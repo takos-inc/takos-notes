@@ -3,8 +3,8 @@
   "files": [
     {
       "path": "index.mjs",
-      "url": "https://raw.githubusercontent.com/takos-inc/takos-notes/29bc4684b955fac16c92ea17bc92c378762d0eed/deploy/takoform-edge-v1/artifacts/worker/index.mjs",
-      "sha256": "a34eeca959f206ffbaa1d906bad3649fa7204c8963a5a61d907c59844aede110",
+      "url": "https://raw.githubusercontent.com/takos-inc/takos-notes/f69a2d5ca79fbb9bcff7cc7433f54b64620aa135/deploy/takoform-edge-v1/artifacts/worker/index.mjs",
+      "sha256": "91ca34d3ddff9d8ecd0c866dc8ec62c776351048c254bf01eb39b7fa90dbe319",
       "mediaType": "application/javascript+module"
     }
   ]
